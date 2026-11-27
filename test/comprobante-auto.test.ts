@@ -1,7 +1,18 @@
 // Pruebas de la decisión de los comprobantes que llegan solos (lib/comprobante-auto.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { decidirComprobante, esReporteDeCierre, notaDeLectura, yaRegistradaIgual, type LecturaTirilla } from "../lib/comprobante-auto.ts";
+import {
+  decidirComprobante,
+  esReporteDeCierre,
+  notaDeLectura,
+  yaRegistradaIgual,
+  lecturaGuardada,
+  datosDeLectura,
+  tirillasUnicas,
+  fotoEsReporte,
+  type LecturaTirilla,
+  type TirillaLeida,
+} from "../lib/comprobante-auto.ts";
 
 const DIA = "2026-11-10";
 const LIBRE = { diaCerrado: false, yaRegistrada: false };
@@ -94,4 +105,49 @@ test("el reporte de cierre se reconoce y una tirilla nunca lo es", () => {
   assert.equal(esReporteDeCierre({ es_comprobante: true, es_reporte: true }), false);
   assert.equal(esReporteDeCierre({ es_comprobante: false, es_reporte: false }), false);
   assert.equal(esReporteDeCierre({ es_comprobante: false }), false);
+});
+
+// ===== Varias tirillas en una foto (27 nov 2026) =====
+
+const tirilla = (o: Partial<TirillaLeida> = {}): TirillaLeida => ({
+  monto: 305000,
+  fecha: "2026-11-27",
+  hora: "15:16",
+  transaccion: "Consignación Bancolombia",
+  titular: "ANA PEREZ",
+  destino: "000",
+  recibo: "111",
+  seguro: true,
+  ...o,
+});
+
+test("la lectura guardada de varias tirillas se recupera tal cual", () => {
+  const l = { es_reporte: false, tirillas: [tirilla(), tirilla({ recibo: "222", monto: 1400000 })] };
+  const guardada = datosDeLectura(l, { motivoRevision: "Un dígito quedó dudoso" });
+  assert.deepEqual(lecturaGuardada(JSON.parse(JSON.stringify(guardada))), l);
+});
+
+test("una lectura vieja (una tirilla por foto) se vuelve a leer", () => {
+  const vieja = { es_comprobante: true, es_reporte: false, ...tirilla(), motivoRevision: "Un dígito quedó dudoso" };
+  assert.equal(lecturaGuardada(vieja), null);
+  assert.equal(lecturaGuardada(null), null);
+  assert.equal(lecturaGuardada({ version: 2, tirillas: "no" }), null);
+  assert.equal(lecturaGuardada({ version: 2, tirillas: [{ monto: 1 }] }), null);
+});
+
+test("la misma tirilla dos veces en la foto cuenta una vez; sin recibo no se junta", () => {
+  assert.equal(tirillasUnicas([tirilla(), tirilla({ recibo: "No. 111" })]).length, 1);
+  assert.equal(tirillasUnicas([tirilla(), tirilla({ recibo: "222" })]).length, 2);
+  assert.equal(tirillasUnicas([tirilla({ recibo: null }), tirilla({ recibo: null })]).length, 2);
+});
+
+test("una foto con tirillas nunca es reporte de cierre", () => {
+  assert.equal(fotoEsReporte({ es_reporte: true, tirillas: [] }), true);
+  assert.equal(fotoEsReporte({ es_reporte: true, tirillas: [tirilla()] }), false);
+  assert.equal(fotoEsReporte({ es_reporte: false, tirillas: [] }), false);
+});
+
+test("una tirilla de la lista (sin es_comprobante) se decide igual", () => {
+  const { es_comprobante: _, ...sinMarca } = buena;
+  assert.equal(decidirComprobante(sinMarca, DIA, LIBRE).accion, "guardar");
 });

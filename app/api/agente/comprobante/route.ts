@@ -3,8 +3,15 @@ import { NextResponse } from "next/server";
 import { revalidatePath } from "next/cache";
 import { crearClienteAdmin } from "@/lib/supabase/admin";
 import { SOPORTES_BUCKET } from "@/lib/queries";
-import { leerComprobante, lecturaDisponible, type Comprobante } from "@/lib/leer-comprobante";
-import { decidirComprobante, esReporteDeCierre, yaRegistradaIgual } from "@/lib/comprobante-auto";
+import { leerComprobante, lecturaDisponible, type LecturaFoto, type Tirilla } from "@/lib/leer-comprobante";
+import {
+  datosDeLectura,
+  decidirComprobante,
+  fotoEsReporte,
+  tirillasUnicas,
+  yaRegistradaIgual,
+  type FilaConsignacion,
+} from "@/lib/comprobante-auto";
 import { fechaDeTirilla } from "@/lib/fecha-tirilla";
 import { avisarAdmins, avisarOperadoras } from "@/lib/avisos";
 import { tokenValido, diaBogota } from "@/lib/agente";
@@ -83,7 +90,7 @@ export async function POST(req: Request) {
 
   // La lectura es lo que más tarda: arranca ya, mientras la foto se guarda.
   let msLectura: number | null = null;
-  const lectura: Promise<Comprobante | Error | null> = lecturaDisponible()
+  const lectura: Promise<LecturaFoto | Error | null> = lecturaDisponible()
     ? (() => {
         const t = Date.now();
         return leerComprobante(buffer, mime).then(
@@ -110,21 +117,50 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: "No se pudo registrar la foto" }, { status: 502 });
   }
 
-  async function aRevisar(motivo: string, leido: Comprobante | null) {
+  /**
+   * La foto queda pendiente en "Llenar desde fotos" con la lectura y el motivo.
+   * @param guardadas las tirillas de la misma foto que sí se guardaron solas
+   */
+  async function aRevisar(
+    motivo: string,
+    leido: LecturaFoto | null,
+    porRevisar: Tirilla[] = [],
+    guardadas: FilaConsignacion[] = [],
+  ) {
     refrescar();
-    // El motivo queda en la foto para el aviso por WhatsApp (app/api/agente/avisos).
-    await sb!.from("corr_soportes").update({ datos: { ...(leido ?? {}), motivoRevision: motivo } }).eq("id", soporte!.id);
-    const monto = leido?.monto ? `${formatCOP(leido.monto)} ` : "";
+    const suma = porRevisar.reduce((t, x) => t + (typeof x.monto === "number" ? x.monto : 0), 0);
+    // El motivo y el monto quedan en la foto para el aviso por WhatsApp (app/api/agente/avisos).
+    await sb!
+      .from("corr_soportes")
+      .update({
+        datos: datosDeLectura(leido ?? { es_reporte: false, tirillas: [] }, {
+          motivoRevision: motivo,
+          monto: suma > 0 ? suma : null,
+        }),
+      })
+      .eq("id", soporte!.id);
+    const primera = porRevisar[0];
+    const monto = suma > 0 ? `${formatCOP(suma)} ` : "";
+    const tipo = porRevisar.length === 1 ? (primera?.transaccion ?? "") : "";
     const aviso = {
       title: "Comprobante por revisar",
-      body: `${monto}${leido?.transaccion ?? ""}`.trim() + (monto || leido?.transaccion ? ". " : "") + motivo,
+      body: `${monto}${tipo}`.trim() + (monto || tipo ? ". " : "") + motivo,
       url: `/luis?fecha=${dia}`,
       tag: `comprobante-${soporte!.id}`,
     };
     await Promise.all([avisarAdmins(sb!, aviso), deOperadora ? avisarOperadoras(sb!, aviso) : Promise.resolve(0)]);
     const ms = tiempos();
-    console.info(`Agente, comprobante: revisar (${motivo}), total ${ms.total} ms, lectura ${ms.lectura ?? "-"} ms`);
-    return NextResponse.json({ ok: true, resultado: "revisar", motivo, ms });
+    console.info(
+      `Agente, comprobante: revisar (${motivo}), guardadas ${guardadas.length}, total ${ms.total} ms, lectura ${ms.lectura ?? "-"} ms`,
+    );
+    return NextResponse.json({
+      ok: true,
+      resultado: "revisar",
+      motivo,
+      consignaciones: guardadas,
+      ...(guardadas[0] ? { consignacion: guardadas[0] } : {}),
+      ms,
+    });
   }
 
   // 2. Esperar la lectura (ya iba corriendo).
@@ -134,10 +170,10 @@ export async function POST(req: Request) {
     console.error("Agente, lectura de comprobante:", resultado);
     return aRevisar("No se pudo leer la foto", null);
   }
-  const leido = resultado;
+  const leido: LecturaFoto = { ...resultado, tirillas: tirillasUnicas(resultado.tirillas) };
 
   // El cierre que la operadora le manda al Sr. Luis no es una tirilla: se descarta.
-  if (esReporteDeCierre(leido)) {
+  if (fotoEsReporte(leido)) {
     await Promise.all([
       sb.storage.from(SOPORTES_BUCKET).remove([path]),
       sb.from("corr_soportes").delete().eq("id", soporte.id),
@@ -146,41 +182,71 @@ export async function POST(req: Request) {
     console.info(`Agente, comprobante: descartada (reporte de cierre), total ${ms.total} ms, lectura ${ms.lectura ?? "-"} ms`);
     return NextResponse.json({ ok: true, resultado: "descartada", motivo: "Es un reporte de cierre, no una tirilla", ms });
   }
+  if (leido.tirillas.length === 0) return aRevisar("La foto no parece una tirilla", leido);
 
-  // 3. Decidir (lib/comprobante-auto.ts). Guardar la lectura en el soporte (la
-  // revisión en la app no vuelve a pagarla) y consultar el día van a la vez.
-  const fecha = fechaDeTirilla(leido.fecha, dia).fecha;
-  const [, { data: cuadre }, { data: iguales }] = await Promise.all([
-    sb.from("corr_soportes").update({ datos: leido }).eq("id", soporte.id),
-    sb.from("corr_cuadres").select("estado").eq("fecha", fecha).maybeSingle(),
-    typeof leido.monto === "number" && leido.hora
-      ? sb.from("corr_consignaciones_luis").select("hora, nota").eq("fecha", fecha).eq("monto", leido.monto)
-      : Promise.resolve({ data: [] as { hora: string | null; nota: string | null }[] }),
+  // 3. Decidir cada tirilla de la foto (lib/comprobante-auto.ts). Guardar la
+  // lectura en el soporte (la revisión en la app no vuelve a pagarla) y
+  // consultar los días van a la vez.
+  const fechaDe = (t: Tirilla) => fechaDeTirilla(t.fecha, dia).fecha;
+  const fechas = [...new Set(leido.tirillas.map(fechaDe))];
+  const [, { data: cuadres }, { data: registradas }] = await Promise.all([
+    sb.from("corr_soportes").update({ datos: datosDeLectura(leido) }).eq("id", soporte.id),
+    sb.from("corr_cuadres").select("fecha, estado").in("fecha", fechas),
+    sb.from("corr_consignaciones_luis").select("fecha, monto, hora, nota").in("fecha", fechas),
   ]);
-  const yaRegistrada = yaRegistradaIgual(leido, iguales ?? []);
-  const decision = decidirComprobante(leido, dia, { diaCerrado: cuadre?.estado === "cerrado", yaRegistrada });
-  if (decision.accion === "revisar") return aRevisar(decision.motivo, leido);
+  const cerrados = new Set((cuadres ?? []).filter((c) => c.estado === "cerrado").map((c) => c.fecha));
 
-  // 4. Guardar la consignación y quitar la foto, que ya cumplió (igual que la carga desde fotos).
-  const { error: insErr } = await sb.from("corr_consignaciones_luis").insert({ ...decision.fila, created_by: null });
-  if (insErr) {
-    console.error("Agente, guardar consignación:", insErr);
-    return aRevisar("No se pudo guardar la consignación", leido);
+  const filas: FilaConsignacion[] = [];
+  const porRevisar: { tirilla: Tirilla; motivo: string }[] = [];
+  for (const t of leido.tirillas) {
+    const f = fechaDe(t);
+    // Lo registrado del día con ese monto, más lo que esta misma foto ya va a guardar.
+    const iguales = [...(registradas ?? []), ...filas].filter((r) => r.fecha === f && r.monto === t.monto);
+    const yaRegistrada = typeof t.monto === "number" && !!t.hora && yaRegistradaIgual(t, iguales);
+    const decision = decidirComprobante(t, dia, { diaCerrado: cerrados.has(f), yaRegistrada });
+    if (decision.accion === "guardar") filas.push(decision.fila);
+    else porRevisar.push({ tirilla: t, motivo: decision.motivo });
   }
+
+  // 4. Guardar las consignaciones seguras (un solo insert: entran todas o ninguna).
+  if (filas.length > 0) {
+    const { error: insErr } = await sb
+      .from("corr_consignaciones_luis")
+      .insert(filas.map((f) => ({ ...f, created_by: null })));
+    if (insErr) {
+      console.error("Agente, guardar consignación:", insErr);
+      return aRevisar("No se pudo guardar la consignación", leido, leido.tirillas);
+    }
+  }
+
+  if (deOperadora && filas.length > 0) {
+    const lista = filas.map((f) => `${formatCOP(f.monto)}${f.hora ? ` de las ${f.hora.slice(0, 5)}` : ""}`).join(", ");
+    await avisarOperadoras(sb, {
+      title: filas.length === 1 ? "Consignación registrada" : "Consignaciones registradas",
+      body: `${lista}. No hay que subirla${filas.length === 1 ? "" : "s"} a mano.`,
+      url: `/luis?fecha=${filas[0].fecha}`,
+      tag: `comprobante-${soporte.id}`,
+    });
+  }
+
+  // Alguna quedó dudosa: la foto se queda para revisar (las guardadas no se
+  // repiten: la revisión quita las que ya están registradas).
+  if (porRevisar.length > 0) {
+    const total = leido.tirillas.length;
+    const motivo =
+      total === 1
+        ? porRevisar[0].motivo
+        : `${porRevisar.length} de ${total} tirillas por revisar: ${[...new Set(porRevisar.map((r) => r.motivo.toLowerCase()))].join("; ")}`;
+    return aRevisar(motivo, leido, porRevisar.map((r) => r.tirilla), filas);
+  }
+
+  // 5. Todas entraron: quitar la foto, que ya cumplió (igual que la carga desde fotos).
   await Promise.all([
     sb.storage.from(SOPORTES_BUCKET).remove([path]),
     sb.from("corr_soportes").delete().eq("id", soporte.id),
   ]);
   refrescar();
-  if (deOperadora) {
-    await avisarOperadoras(sb, {
-      title: "Consignación registrada",
-      body: `${formatCOP(decision.fila.monto)}${decision.fila.hora ? ` de las ${decision.fila.hora.slice(0, 5)}` : ""}. No hay que subirla a mano.`,
-      url: `/luis?fecha=${decision.fila.fecha}`,
-      tag: `comprobante-${soporte.id}`,
-    });
-  }
   const ms = tiempos();
-  console.info(`Agente, comprobante: guardado, total ${ms.total} ms, lectura ${ms.lectura ?? "-"} ms`);
-  return NextResponse.json({ ok: true, resultado: "guardado", consignacion: decision.fila, ms });
+  console.info(`Agente, comprobante: guardado (${filas.length}), total ${ms.total} ms, lectura ${ms.lectura ?? "-"} ms`);
+  return NextResponse.json({ ok: true, resultado: "guardado", consignacion: filas[0], consignaciones: filas, ms });
 }

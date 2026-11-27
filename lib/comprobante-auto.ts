@@ -11,7 +11,8 @@ import { fechaDeTirilla } from "./fecha-tirilla.ts";
 
 /** Lo que devuelve el lector (lib/leer-comprobante.ts), solo los campos que usa la decisión. */
 export interface LecturaTirilla {
-  es_comprobante: boolean;
+  /** Solo las lecturas viejas (una tirilla por foto) lo traen; en la lista siempre es tirilla. */
+  es_comprobante?: boolean;
   /** La imagen es un reporte o cierre (lista de consignaciones con total), no una tirilla. */
   es_reporte?: boolean;
   monto: number | null;
@@ -81,7 +82,7 @@ export function decidirComprobante(
 ): Decision {
   const f = fechaDeTirilla(l.fecha, dia);
 
-  if (!l.es_comprobante) return { accion: "revisar", motivo: "La foto no parece una tirilla", fecha: f.fecha };
+  if (l.es_comprobante === false) return { accion: "revisar", motivo: "La foto no parece una tirilla", fecha: f.fecha };
   if (typeof l.monto !== "number" || !Number.isInteger(l.monto) || l.monto <= 0) {
     return { accion: "revisar", motivo: "No se leyó el monto", fecha: f.fecha };
   }
@@ -107,4 +108,95 @@ export function decidirComprobante(
  */
 export function esReporteDeCierre(l: Pick<LecturaTirilla, "es_comprobante" | "es_reporte">): boolean {
   return l.es_reporte === true && !l.es_comprobante;
+}
+
+/** Una tirilla como la devuelve el lector de varias por foto (lib/leer-comprobante.ts). */
+export interface TirillaLeida {
+  monto: number | null;
+  fecha: string | null;
+  hora: string | null;
+  transaccion: string | null;
+  titular: string | null;
+  destino: string | null;
+  recibo: string | null;
+  seguro: boolean;
+}
+
+/** Lo que se lee de una foto: puede traer varias tirillas (27 nov 2026). */
+export interface LecturaFoto<T extends TirillaLeida = TirillaLeida> {
+  es_reporte: boolean;
+  tirillas: T[];
+}
+
+/** Versión de lo que se guarda en corr_soportes.datos con la lectura de varias tirillas. */
+export const VERSION_LECTURA = 2;
+
+/**
+ * La lectura guardada en la foto, si es del formato de varias tirillas. Las de
+ * antes (una sola tirilla por foto) devuelven null y se vuelven a leer: así una
+ * foto con dos tirillas que se leyó a medias sale completa la próxima vez.
+ */
+export function lecturaGuardada(datos: unknown): LecturaFoto | null {
+  if (!datos || typeof datos !== "object" || Array.isArray(datos)) return null;
+  const d = datos as { version?: unknown; es_reporte?: unknown; tirillas?: unknown };
+  if (d.version !== VERSION_LECTURA || !Array.isArray(d.tirillas)) return null;
+  const tirillas: TirillaLeida[] = [];
+  for (const t of d.tirillas) {
+    if (!t || typeof t !== "object") return null;
+    const x = t as Record<string, unknown>;
+    const texto = (v: unknown) => (typeof v === "string" ? v : null);
+    if (typeof x.seguro !== "boolean") return null;
+    tirillas.push({
+      monto: typeof x.monto === "number" ? x.monto : null,
+      fecha: texto(x.fecha),
+      hora: texto(x.hora),
+      transaccion: texto(x.transaccion),
+      titular: texto(x.titular),
+      destino: texto(x.destino),
+      recibo: texto(x.recibo),
+      seguro: x.seguro,
+    });
+  }
+  return { es_reporte: d.es_reporte === true, tirillas };
+}
+
+/** Un valor que se puede guardar en una columna jsonb. */
+type DatoJson = string | number | boolean | null | DatoJson[] | { [k: string]: DatoJson | undefined };
+
+/** Lo que se guarda en corr_soportes.datos (más los campos extra del aviso). */
+export function datosDeLectura(
+  l: LecturaFoto,
+  extra: Record<string, DatoJson | undefined> = {},
+): { [k: string]: DatoJson | undefined } {
+  const tirillas = l.tirillas.map((t) => ({
+    monto: t.monto,
+    fecha: t.fecha,
+    hora: t.hora,
+    transaccion: t.transaccion,
+    titular: t.titular,
+    destino: t.destino,
+    recibo: t.recibo,
+    seguro: t.seguro,
+  }));
+  return { version: VERSION_LECTURA, es_reporte: l.es_reporte, tirillas, ...extra };
+}
+
+/**
+ * La misma tirilla dos veces en la foto (mismo recibo) cuenta una sola vez.
+ * Sin recibo legible no se junta nada: dos iguales sin recibo pueden ser dos.
+ */
+export function tirillasUnicas<T extends Pick<TirillaLeida, "recibo">>(tirillas: T[]): T[] {
+  const vistos = new Set<string>();
+  return tirillas.filter((t) => {
+    const r = soloDigitos(t.recibo);
+    if (!r) return true;
+    if (vistos.has(r)) return false;
+    vistos.add(r);
+    return true;
+  });
+}
+
+/** El reporte de cierre a nivel de foto: lo dice el lector y no trae ninguna tirilla. */
+export function fotoEsReporte(l: Pick<LecturaFoto, "es_reporte" | "tirillas">): boolean {
+  return esReporteDeCierre({ es_reporte: l.es_reporte, es_comprobante: l.tirillas.length > 0 });
 }

@@ -8,9 +8,10 @@ import { diaEstaCerrado, SOPORTES_BUCKET } from "@/lib/queries";
 import {
   leerComprobante,
   lecturaDisponible,
-  comprobanteSchema,
-  type Comprobante,
+  lecturaFotoSchema,
+  type Tirilla,
 } from "@/lib/leer-comprobante";
+import { lecturaGuardada, datosDeLectura, tirillasUnicas } from "@/lib/comprobante-auto";
 import { formatFecha } from "@/lib/format";
 import { fechaDeTirilla, fechasCercanas } from "@/lib/fecha-tirilla";
 import { CONTEXTO_COMPENSACION } from "@/lib/compensacion";
@@ -212,7 +213,8 @@ export async function agregarConsignacionesLote(raw: unknown) {
 }
 
 const desdeFotosSchema = z.object({
-  soporteIds: z.array(z.string().uuid()).min(1).max(500),
+  // Puede ir vacía: de una foto con dos tirillas, si se guarda una sola, la foto se queda.
+  soporteIds: z.array(z.string().uuid()).max(500),
 });
 
 /**
@@ -241,6 +243,7 @@ export async function agregarConsignacionesDesdeFotos(raw: unknown): Promise<Res
   const res = await agregarLote("corr_consignaciones_luis", raw);
   if (!res.ok) return res;
 
+  if (ids.data.soporteIds.length === 0) return { ...res, fotosBorradas: 0 };
   const sb = await createClient();
   const { data: fotos } = await sb
     .from("corr_soportes")
@@ -267,6 +270,8 @@ export async function agregarCompensacionesLote(raw: unknown) {
 
 // ===== Leer los montos de las fotos de los comprobantes =====
 export interface ComprobanteLeido {
+  /** Una por tirilla: "soporteId:indice" (una foto puede traer varias). */
+  clave: string;
   soporteId: string;
   nombre: string | null;
   monto: number | null;
@@ -314,13 +319,15 @@ export async function leerComprobantesDelDia(
     return { ok: false, error: "No hay fotos de comprobantes en este día." };
   }
 
-  const salida: ComprobanteLeido[] = new Array(soportes.length);
+  // Una foto puede traer varias tirillas: cada una sale como su propio renglón.
+  const porFoto: ComprobanteLeido[][] = new Array(soportes.length);
 
-  const deDatos = (id: string, nombre: string | null, d: Comprobante): ComprobanteLeido => {
+  const deTirilla = (id: string, nombre: string | null, d: Tirilla, i: number): ComprobanteLeido => {
     // Una fecha leída lejos del día abierto no se cree: queda en el día y entra
     // desmarcada para revisar.
     const f = fechaDeTirilla(d.fecha, fecha);
     return {
+      clave: `${id}:${i}`,
       soporteId: id,
       nombre,
       monto: d.monto,
@@ -331,9 +338,29 @@ export async function leerComprobantesDelDia(
       destino: d.destino,
       recibo: d.recibo,
       seguro: d.seguro && !f.rara,
-      esComprobante: d.es_comprobante,
+      esComprobante: true,
       fechaRara: f.rara,
     };
+  };
+  const fallida = (id: string, nombre: string | null, error?: string): ComprobanteLeido => ({
+    clave: `${id}:0`,
+    soporteId: id,
+    nombre,
+    monto: null,
+    fecha: null,
+    hora: null,
+    transaccion: null,
+    titular: null,
+    destino: null,
+    recibo: null,
+    seguro: false,
+    esComprobante: false,
+    fechaRara: null,
+    error,
+  });
+  const deFoto = (id: string, nombre: string | null, tirillas: Tirilla[]): ComprobanteLeido[] => {
+    const unicas = tirillasUnicas(tirillas);
+    return unicas.length > 0 ? unicas.map((t, i) => deTirilla(id, nombre, t, i)) : [fallida(id, nombre)];
   };
 
   const cola = soportes.map((s, i) => ({ s, i }));
@@ -343,10 +370,11 @@ export async function leerComprobantesDelDia(
       if (!item) return;
       const { s, i } = item;
 
-      // Ya leída antes: se reusa y no se vuelve a cobrar.
-      const cacheada = comprobanteSchema.safeParse(s.datos);
+      // Ya leída antes con el lector de varias tirillas: se reusa y no se vuelve
+      // a cobrar. Las lecturas viejas (una sola tirilla por foto) se leen otra vez.
+      const cacheada = lecturaFotoSchema.safeParse(lecturaGuardada(s.datos));
       if (cacheada.success) {
-        salida[i] = deDatos(s.id, s.nombre, cacheada.data);
+        porFoto[i] = deFoto(s.id, s.nombre, cacheada.data.tirillas);
         continue;
       }
 
@@ -355,28 +383,14 @@ export async function leerComprobantesDelDia(
         if (error || !archivo) throw new Error("No se pudo abrir la foto.");
         const buffer = Buffer.from(await archivo.arrayBuffer());
         const leido = await leerComprobante(buffer, s.mime || archivo.type || "image/jpeg");
-        await sb.from("corr_soportes").update({ datos: leido }).eq("id", s.id);
-        salida[i] = deDatos(s.id, s.nombre, leido);
+        await sb.from("corr_soportes").update({ datos: datosDeLectura(leido) }).eq("id", s.id);
+        porFoto[i] = deFoto(s.id, s.nombre, leido.tirillas);
       } catch (e) {
         // Los errores propios vienen en español; los del servicio de lectura (en
         // inglés) no se muestran tal cual: quedan en el log del servidor.
         const propio = e instanceof Error && /^(No se |Formato no admitido)/.test(e.message);
         if (!propio) console.error("Lectura de comprobante:", e);
-        salida[i] = {
-          soporteId: s.id,
-          nombre: s.nombre,
-          monto: null,
-          fecha: null,
-          hora: null,
-          transaccion: null,
-          titular: null,
-          destino: null,
-          recibo: null,
-          seguro: false,
-          esComprobante: false,
-          fechaRara: null,
-          error: propio ? (e as Error).message : "No se pudo leer la foto.",
-        };
+        porFoto[i] = [fallida(s.id, s.nombre, propio ? (e as Error).message : "No se pudo leer la foto.")];
       }
     }
   }
@@ -384,10 +398,11 @@ export async function leerComprobantesDelDia(
   await Promise.all(
     Array.from({ length: Math.min(LECTURAS_EN_PARALELO, soportes.length) }, trabajador),
   );
+  const salida = porFoto.flat();
 
   // Las ya registradas se quitan. Misma clave que agregarLote (día, monto y
   // hora HH:MM), y con cupo: si hay dos consignaciones iguales registradas,
-  // se quitan a lo sumo dos fotos con esa clave.
+  // se quitan a lo sumo dos tirillas con esa clave.
   const clave = (f: string, monto: number, hora: string) => `${f}|${monto}|${hora.slice(0, 5)}`;
   const leidas = salida.filter(
     (c) => c.esComprobante && typeof c.monto === "number" && c.monto > 0 && !!c.hora,
@@ -412,21 +427,23 @@ export async function leerComprobantesDelDia(
       const k = clave(c.fecha ?? fecha, c.monto as number, c.hora as string);
       const kr = c.recibo ? `${k}|${c.recibo}` : null;
       if (kr && recibosQuitados.has(kr)) {
-        yaRegistradas.add(c.soporteId);
+        yaRegistradas.add(c.clave);
         continue;
       }
       const n = cupo.get(k) ?? 0;
       if (n > 0) {
         cupo.set(k, n - 1);
-        yaRegistradas.add(c.soporteId);
+        yaRegistradas.add(c.clave);
         if (kr) recibosQuitados.add(kr);
       }
     }
   }
 
+  // Una foto se borra solo si TODAS sus tirillas ya están registradas: con dos
+  // tirillas en la foto, la que falta tiene que seguir a la vista.
   let quitadas = 0;
-  if (yaRegistradas.size > 0) {
-    const fotos = soportes.filter((s) => yaRegistradas.has(s.id));
+  const fotos = soportes.filter((s, i) => porFoto[i].every((c) => yaRegistradas.has(c.clave)));
+  if (fotos.length > 0) {
     await sb.storage.from(SOPORTES_BUCKET).remove(fotos.map((f) => f.path));
     const { error } = await sb
       .from("corr_soportes")
@@ -442,7 +459,7 @@ export async function leerComprobantesDelDia(
     }
   }
 
-  return { ok: true, items: salida.filter((c) => !yaRegistradas.has(c.soporteId)), quitadas };
+  return { ok: true, items: salida.filter((c) => !yaRegistradas.has(c.clave)), quitadas };
 }
 
 // ===== Corregir (monto / hora / nota) sin borrar =====

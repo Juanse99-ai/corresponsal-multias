@@ -15,15 +15,8 @@ import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 const MIMES = ["image/jpeg", "image/png", "image/gif", "image/webp"] as const;
 export type MimeImagen = (typeof MIMES)[number];
 
-export const comprobanteSchema = z.object({
-  /** false si la foto no es una tirilla de transacción. */
-  es_comprobante: z.boolean(),
-  /**
-   * true si la imagen es un reporte o cierre: una lista de varias
-   * consignaciones con horas y un total (el que Lucy le manda al Sr. Luis al
-   * final del día). No es una tirilla y se descarta sin revisar (18 nov 2026).
-   */
-  es_reporte: z.boolean(),
+/** Una tirilla dentro de la foto. */
+export const tirillaSchema = z.object({
   /** Pesos enteros, sin centavos. "$266.000,00" -> 266000. */
   monto: z.number().nullable(),
   /** "YYYY-MM-DD" tomado de la tirilla. */
@@ -38,20 +31,39 @@ export const comprobanteSchema = z.object({
   destino: z.string().nullable(),
   /** Número de recibo: sirve para no repetir el mismo comprobante. */
   recibo: z.string().nullable(),
-  /** false si algún dígito del monto o la hora quedó dudoso. */
+  /** false si algún dígito del monto o la hora quedó dudoso, o la tirilla sale cortada. */
   seguro: z.boolean(),
 });
 
-export type Comprobante = z.infer<typeof comprobanteSchema>;
+export type Tirilla = z.infer<typeof tirillaSchema>;
+
+/**
+ * Lo que sale de una foto. Una foto puede traer varias tirillas, una al lado
+ * de la otra (27 nov 2026: llegó una con dos y solo se leyó una).
+ */
+export const lecturaFotoSchema = z.object({
+  /**
+   * true si la imagen es un reporte o cierre: una lista de varias
+   * consignaciones con horas y un total (el que Lucy le manda al Sr. Luis al
+   * final del día). No es una tirilla y se descarta sin revisar (18 nov 2026).
+   */
+  es_reporte: z.boolean(),
+  /** Todas las tirillas de transacción que se ven en la foto; vacía si no hay ninguna. */
+  tirillas: z.array(tirillaSchema),
+});
+
+export type LecturaFoto = z.infer<typeof lecturaFotoSchema>;
 
 const INSTRUCCIONES = `Lees fotos de tirillas de un corresponsal bancario en Colombia (Wompi / Bancolombia). Son fotos de papel térmico, muchas veces curvas, con marca de agua y sombras.
 
-Saca solo lo que esté impreso en la tirilla:
+Una foto puede traer VARIAS tirillas: una al lado de la otra, una encima de otra o montadas a medias. Antes de leer, cuenta cuántas tirillas distintas se ven (cada una tiene su propio "TRANSACCIÓN EXITOSA", su "Monto" y su "Recibo") y devuelve una entrada en tirillas por cada una, de izquierda a derecha y de arriba abajo. No te quedes con una sola ni mezcles datos de dos tirillas en la misma entrada.
+
+De cada tirilla saca solo lo que esté impreso en ella:
 
 - monto: el valor de la transacción, el que aparece junto a "Monto". En Colombia el punto separa miles y la coma los centavos: "$266.000,00" son 266000 pesos. Devuélvelo como número entero de pesos, sin centavos y sin separadores.
 - fecha: la de la tirilla, en formato YYYY-MM-DD. "SEP 07 2026" es 2026-09-07.
 - hora: la de la tirilla en 24 horas, HH:MM, sin segundos.
-- transaccion: el tipo, tal como está impreso ("Recarga Nequi", "Retiro", "Depósito").
+- transaccion: el tipo, tal como está impreso ("Recarga Nequi", "Retiro", "Depósito", "Consignación Bancolombia").
 - titular: el nombre de la persona destino.
 - destino: el número Nequi, celular o número de cuenta destino.
 - recibo: el número que aparece junto a "Recibo".
@@ -59,10 +71,12 @@ Saca solo lo que esté impreso en la tirilla:
 Reglas que no puedes romper:
 
 - No adivines. Si un dígito del monto o de la hora no se distingue con certeza, pon seguro en false.
+- Si una tirilla sale cortada por el borde de la foto o tapada por otra, y el monto o la hora no se ven completos, igual va en la lista, pero con seguro en false y lo que no se vea en null. Nunca completes un monto a medias.
 - Nunca confundas el monto con el número de recibo, el RRN, la aprobación, el terminal ni el número de cuenta.
-- Si la foto no es una tirilla de transacción, pon es_comprobante en false y todo lo demás en null.
-- es_reporte va en true solo si la imagen es un reporte o cierre: una lista o tabla de varias consignaciones (horas y montos) con un total, por ejemplo una captura de pantalla de una app. Una tirilla de papel nunca es reporte. En ese caso es_comprobante va en false.
-- Si la transacción no dice que fue exitosa, pon seguro en false.
+- Si la misma tirilla aparece dos veces (mismo recibo), va una sola vez.
+- Si la foto no tiene ninguna tirilla de transacción, tirillas va vacía.
+- es_reporte va en true solo si la imagen es un reporte o cierre: una lista o tabla de varias consignaciones (horas y montos) con un total, por ejemplo una captura de pantalla de una app. Una tirilla de papel nunca es reporte, ni varias tirillas juntas en una foto. Si es reporte, tirillas va vacía.
+- Si una transacción no dice que fue exitosa, pon seguro en false en esa tirilla.
 - Un campo que no aparezca en la tirilla va en null; no lo inventes.`;
 
 export function esMimeValido(m: string): m is MimeImagen {
@@ -98,7 +112,8 @@ export function esfuerzoLectura(): Esfuerzo | undefined {
   return (ESFUERZOS as readonly string[]).includes(v ?? "") ? (v as Esfuerzo) : undefined;
 }
 
-export async function leerComprobante(imagen: Buffer, mime: string): Promise<Comprobante> {
+/** Lee todas las tirillas de una foto. */
+export async function leerComprobante(imagen: Buffer, mime: string): Promise<LecturaFoto> {
   if (!esMimeValido(mime)) {
     throw new Error(`Formato no admitido para leer: ${mime || "desconocido"}`);
   }
@@ -106,7 +121,7 @@ export async function leerComprobante(imagen: Buffer, mime: string): Promise<Com
   const client = new Anthropic();
   const res = await client.messages.parse({
     model: modeloLectura(),
-    max_tokens: 2000,
+    max_tokens: 4000,
     system: INSTRUCCIONES,
     messages: [
       {
@@ -116,12 +131,12 @@ export async function leerComprobante(imagen: Buffer, mime: string): Promise<Com
             type: "image",
             source: { type: "base64", media_type: mime, data: imagen.toString("base64") },
           },
-          { type: "text", text: "Lee esta tirilla." },
+          { type: "text", text: "Lee todas las tirillas de esta foto." },
         ],
       },
     ],
     output_config: {
-      format: zodOutputFormat(comprobanteSchema),
+      format: zodOutputFormat(lecturaFotoSchema),
       ...(esfuerzoLectura() ? { effort: esfuerzoLectura() } : {}),
     },
   });

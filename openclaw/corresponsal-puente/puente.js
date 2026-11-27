@@ -130,14 +130,25 @@ async function archivosWhatsApp(base) {
 /** Lo que se le dice a la operadora según lo que respondió la app (null si nada). */
 export function mensajeParaOperadora(cuerpo) {
   if (!cuerpo) return "Tu foto no llegó a la app. Súbela a mano.";
+  // Una foto puede traer varias tirillas: la app manda todas en `consignaciones`
+  // (27 nov 2026); las versiones de antes solo mandaban `consignacion`.
+  const guardadas = Array.isArray(cuerpo.consignaciones)
+    ? cuerpo.consignaciones
+    : cuerpo.consignacion
+      ? [cuerpo.consignacion]
+      : [];
+  const lista = guardadas
+    .map((c) => `${pesos(c?.monto)}${typeof c?.hora === "string" && c.hora ? ` de las ${c.hora.slice(0, 5)}` : ""}`)
+    .join(", ");
   if (cuerpo.resultado === "guardado") {
-    const c = cuerpo.consignacion ?? {};
-    const hora = typeof c.hora === "string" && c.hora ? ` de las ${c.hora.slice(0, 5)}` : "";
-    return `Consignación registrada: ${pesos(c.monto)}${hora}. No hay que subirla a mano.`;
+    return guardadas.length > 1
+      ? `Consignaciones registradas: ${lista}. No hay que subirlas a mano.`
+      : `Consignación registrada: ${lista || pesos(undefined)}. No hay que subirla a mano.`;
   }
   if (cuerpo.resultado === "revisar") {
     const motivo = String(cuerpo.motivo ?? "").replace(/\.$/, "");
-    return `Tu foto quedó por revisar${motivo ? ` (${motivo})` : ""}. No la mandes otra vez.`;
+    const yaEntro = guardadas.length > 0 ? `Registré ${lista}. ` : "";
+    return `${yaEntro}Tu foto quedó por revisar${motivo ? ` (${motivo})` : ""}. No la mandes otra vez.`;
   }
   return null;
 }

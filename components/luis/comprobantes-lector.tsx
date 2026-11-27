@@ -107,7 +107,11 @@ export function ComprobantesLector({
     startTransition(async () => {
       const res = await guardarLote({
         fecha,
-        soporteIds: seleccion.map((c) => c.soporteId),
+        // Una foto se borra solo si se guardan todas sus tirillas a la vista
+        // (las que ya estaban registradas no salen en la lista).
+        soporteIds: [...new Set(seleccion.map((c) => c.soporteId))].filter((id) =>
+          (items ?? []).every((c) => c.soporteId !== id || seleccion.includes(c)),
+        ),
         items: seleccion.map((c) => ({
           fecha: c.fecha ?? fecha,
           monto: c.monto as number,
@@ -187,7 +191,7 @@ export function ComprobantesLector({
                     const utilizable = sirve(c);
                     const activo = marcado(i, c);
                     return (
-                      <Fragment key={c.soporteId}>
+                      <Fragment key={c.clave}>
                         {i > 0 && <ItemSeparator />}
                         <Item
                           asChild

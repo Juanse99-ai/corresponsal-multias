@@ -351,6 +351,25 @@ test("lo que se le dice a la operadora según cómo quedó su foto", () => {
     mensajeParaOperadora({ resultado: "revisar", motivo: "No se leyó la hora." }),
     "Tu foto quedó por revisar (No se leyó la hora). No la mandes otra vez.",
   );
+  // Una foto con dos tirillas (27 nov 2026).
+  assert.equal(
+    mensajeParaOperadora({
+      resultado: "guardado",
+      consignaciones: [
+        { monto: 305000, hora: "15:16:00" },
+        { monto: 1400000, hora: "15:49:00" },
+      ],
+    }),
+    "Consignaciones registradas: $305.000 de las 15:16, $1.400.000 de las 15:49. No hay que subirlas a mano.",
+  );
+  assert.equal(
+    mensajeParaOperadora({
+      resultado: "revisar",
+      motivo: "1 de 2 tirillas por revisar: un dígito quedó dudoso",
+      consignaciones: [{ monto: 305000, hora: "15:16:00" }],
+    }),
+    "Registré $305.000 de las 15:16. Tu foto quedó por revisar (1 de 2 tirillas por revisar: un dígito quedó dudoso). No la mandes otra vez.",
+  );
   assert.equal(mensajeParaOperadora({ resultado: "ya_recibida" }), null);
   assert.equal(mensajeParaOperadora(null), "Tu foto no llegó a la app. Súbela a mano.");
 });
